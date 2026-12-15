@@ -4225,8 +4225,43 @@ function investAfterChange(){
     if (isInvestVisible()) renderInvestPage();
   }
 }
+  
+/* ---------- Live prices fetch (instant cache-busted fetch + optional workflow trigger) ---------- */
+function triggerGithubPriceWorkflow(url){
+  var token = window.GITHUB_ACTIONS_TOKEN || localStorage.getItem("ledgerline_gh_token") || "";
+  if (!token) return Promise.resolve(false);
+  var m = String(url || "").match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\//i);
+  if (!m) return Promise.resolve(false);
+  var owner = m[1], repo = m[2];
+  var wf = window.GITHUB_PRICE_WORKFLOW || "instant-refresh-prices.yml";
+  return fetch("https://api.github.com/repos/" + owner + "/" + repo + "/actions/workflows/" + wf + "/dispatches", {
+    method: "POST",
+    headers: {
+      "Authorization": "Bearer " + token,
+      "Accept": "application/vnd.github+json",
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({ ref: "main" })
+  }).then(function(res){ return res.ok || res.status === 204; }).catch(function(){ return false; });
+}
 
-/* ---------- Live prices fetch (with cache busting & clear feedback) ---------- */
+function fetchPricesOnce(url){
+  var bustUrl = url + (url.indexOf("?") === -1 ? "?" : "&") + "_t=" + Date.now() + "&_r=" + Math.random().toString(36).slice(2, 7);
+  return fetch(bustUrl, { cache: "no-store" })
+    .then(function(r){ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+    .then(function(j){
+      invest.prices = j;
+      invest.pricesError = "";
+      invest.pricesAt = Date.now();
+      if (appIsActive()){
+        renderKPIs();
+        renderAccounts();
+        if (isInvestVisible()) renderInvestPage();
+      }
+      return j;
+    });
+}
+
 function fetchPrices(manual){
   var url = investPricesUrl(window.location, window.PRICES_URL);
   if (!url){
@@ -4235,25 +4270,34 @@ function fetchPrices(manual){
     if (manual) toast("Prices URL not configured on local file — host on GitHub Pages or set window.PRICES_URL.", 5000);
     return Promise.resolve();
   }
+  var btn = $("#btnInvRefresh");
   if (manual){
+    if (btn) btn.disabled = true;
     var chip = $("#invPriceChip"), txt = $("#invPriceText");
-    if (chip && txt){ chip.className = "price-chip"; txt.textContent = "Fetching latest prices…"; }
+    if (chip && txt){ chip.className = "price-chip"; txt.textContent = "Refreshing prices now…"; }
   }
-  var bustUrl = url + (url.indexOf("?") === -1 ? "?" : "&") + "_t=" + Date.now();
-  return fetch(bustUrl, { cache: "no-store" })
-    .then(function(r){ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+
+  return fetchPricesOnce(url)
     .then(function(j){
-      invest.prices = j; invest.pricesError = ""; invest.pricesAt = Date.now();
-      if (appIsActive()){ renderKPIs(); renderAccounts(); if (isInvestVisible()) renderInvestPage(); }
-      if (manual){
-        var age = j && j.updated ? fmtAge(priceFreshness(j.updated, Date.now()).ageMin) : "just loaded";
-        toast("Prices refreshed (feed updated " + age + ")");
-      }
+      return triggerGithubPriceWorkflow(url).then(function(triggered){
+        if (manual){
+          var age = j && j.updated ? fmtAge(priceFreshness(j.updated, Date.now()).ageMin) : "just loaded";
+          toast(triggered
+            ? "Instant refresh started on GitHub & latest feed loaded (" + age + ")"
+            : "Prices refreshed immediately (feed updated " + age + ")");
+        }
+        if (triggered){
+          setTimeout(function(){ fetchPricesOnce(url).catch(function(){}); }, 25000);
+        }
+      });
     })
     .catch(function(err){
       invest.pricesError = (err && err.message) || "fetch failed";
       if (isInvestVisible()) renderPriceChip();
       if (manual) toast("Could not load prices.json (" + invest.pricesError + "). Make sure the 'prices' branch exists in your GitHub repo.", 5500);
+    })
+    .finally(function(){
+      if (btn) btn.disabled = false;
     });
 }
 function investStartPolling(){
