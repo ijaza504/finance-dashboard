@@ -1,0 +1,32 @@
+name: Instant Refresh PSX Prices
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: psx-prices
+  cancel-in-progress: true
+
+jobs:
+  instant-fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch latest PSX prices immediately
+        run: python3 scripts/fetch_prices.py /tmp/prices.json tickers.txt
+
+      - name: Publish fresh prices.json to 'prices' branch
+        run: |
+          git config user.name  "price-bot"
+          git config user.email "price-bot@users.noreply.github.com"
+          git checkout --orphan prices-publish
+          git rm -rf --quiet . || true
+          cp /tmp/prices.json prices.json
+          git add prices.json
+          git commit --quiet -m "Instant PSX refresh $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push --force origin HEAD:prices
