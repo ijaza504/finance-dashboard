@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: psx-prices
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   fetch:
