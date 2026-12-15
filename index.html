@@ -4541,7 +4541,7 @@ function renderHoldings(H){
       '<td class="num tabular">' + fmtCurrency(T.valueUsed) + '</td>' +
       '<td class="num tabular ' + (anyP ? plClass(T.unrealized) : "") + '">' + (anyP ? fmtSigned(T.unrealized) + " (" + fmtSignedPct(T.unrealizedPct) + ")" : "—") + '</td>' +
       '<td class="num tabular">' + totalDayHtml + '</td>' +
-      '<td class="num tabular">100%</td></tr>';
+      '<td class="num tabular">100%</td></tr>';}
 
   var cw = $("#invClosedWrap"), cb = $("#invClosedBody");
   cw.style.display = H.closed.length ? "" : "none"; cb.innerHTML = "";
