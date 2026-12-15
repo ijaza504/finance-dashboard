@@ -4267,22 +4267,46 @@ function triggerGithubPriceWorkflow(url){
 }
 
 function fetchPricesOnce(url){
-  var bustUrl = url + (url.indexOf("?") === -1 ? "?" : "&") + "_t=" + Date.now() + "&_r=" + Math.random().toString(36).slice(2, 7);
-  return fetch(bustUrl, { cache: "no-store" })
-    .then(function(r){ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
-    .then(function(j){
-      invest.prices = j;
-      invest.pricesError = "";
-      invest.pricesAt = Date.now();
-      if (appIsActive()){
-        renderKPIs();
-        renderAccounts();
-        if (isInvestVisible()) renderInvestPage();
-      }
-      return j;
+  var bust = "_t=" + Date.now() + "&_r=" + Math.random().toString(36).slice(2, 7);
+  var m = String(url || "").match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/i);
+
+  function applyLoadedData(j){
+    invest.prices = j;
+    invest.pricesError = "";
+    invest.pricesAt = Date.now();
+    if (appIsActive()){
+      renderKPIs();
+      renderAccounts();
+      if (isInvestVisible()) renderInvestPage();
+    }
+    return j;
+  }
+
+  function fetchFromRaw(){
+    var rawBustUrl = url + (url.indexOf("?") === -1 ? "?" : "&") + bust;
+    return fetch(rawBustUrl, { cache: "no-store" })
+      .then(function(r){ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(applyLoadedData);
+  }
+
+  if (!m) return fetchFromRaw();
+
+  var owner = m[1], repo = m[2], branch = m[3], filePath = m[4];
+  var apiUrl = "https://api.github.com/repos/" + owner + "/" + repo + "/contents/" + filePath + "?ref=" + encodeURIComponent(branch) + "&" + bust;
+  var headers = { "Accept": "application/vnd.github.raw" };
+  var token = window.GITHUB_ACTIONS_TOKEN || localStorage.getItem("ledgerline_gh_token") || "";
+  if (token) headers["Authorization"] = "Bearer " + token;
+
+  return fetch(apiUrl, { cache: "no-store", headers: headers })
+    .then(function(r){
+      if (!r.ok) throw new Error("API " + r.status);
+      return r.json();
+    })
+    .then(applyLoadedData)
+    .catch(function(){
+      return fetchFromRaw();
     });
 }
-
 function pollUntilUpdated(url, prevUpdated){
   var attempts = 0;
   var maxAttempts = 6; // up to ~60 seconds
