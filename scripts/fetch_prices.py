@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """
-Fetches the latest PSX share prices from https://dps.psx.com.pk/company/<SYMBOL>
-for symbols listed in tickers.txt and writes them to a JSON file for the
-dashboard to read.
+Fetches the latest PSX share prices and previous close (LDCP) from
+https://dps.psx.com.pk/company/<SYMBOL> for symbols listed in tickers.txt
+and writes them to a JSON file for the dashboard to read.
 
-  python3 fetch_prices.py OUTPUT.json [tickers.txt]
-
-Safety rules:
-- Prices are only ever copied from PSX — nothing is estimated, simulated or filled in.
-- If no prices can be fetched, the script exits with an error and writes NOTHING,
-  so any previous prices stay in place and the dashboard shows how old they are.
+  python3 scripts/fetch_prices.py OUTPUT.json [tickers.txt]
 """
 import datetime
 import json
@@ -56,43 +51,84 @@ def parse_number(text):
         return None
 
 
+def extract_ldcp_fallback(html_text):
+    """Fallback regex to extract LDCP / Previous Close if label/value pair is present."""
+    patterns = [
+        r"(?:LDCP|Previous\s*Close)[^0-9\-]{0,80}(-?\d[\d,]*(?:\.\d+)?)",
+        r"data-ldcp[\"']?\s*[:=]\s*[\"']?(-?\d[\d,]*(?:\.\d+)?)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, html_text, re.IGNORECASE)
+        if m:
+            val = parse_number(m.group(1))
+            if val is not None and val > 0:
+                return val
+    return None
+
+
 class CompanyQuoteParser(HTMLParser):
-    """Extracts quote__close, quote__name, and quote__sector from /company/<SYMBOL>."""
+    """Extracts quote__close, quote__name, quote__sector, and LDCP from /company/<SYMBOL>."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self._stack = []
         self._capture_cls = None
         self._buf = []
+        self._capture_ldcp_next = False
+        self._saw_ldcp_label = False
         self.close_text = None
         self.name_text = None
         self.sector_text = None
+        self.ldcp_text = None
 
     def handle_starttag(self, tag, attrs):
-        cls = dict(attrs).get("class", "") or ""
+        attrs_dict = dict(attrs)
+        cls = attrs_dict.get("class", "") or ""
         self._stack.append((tag, cls))
-        for target in ("quote__close", "quote__name", "quote__sector"):
+
+        for target in ("quote__close", "quote__name", "quote__sector", "quote__ldcp"):
             if re.search(r"\b" + re.escape(target) + r"\b", cls) and self._capture_cls is None:
                 self._capture_cls = target
                 self._buf = []
+                return
+
+        if self._saw_ldcp_label and self._capture_cls is None and self.ldcp_text is None:
+            self._capture_ldcp_next = True
+            self._buf = []
 
     def handle_data(self, data):
-        if self._capture_cls is not None:
+        if self._capture_cls is not None or self._capture_ldcp_next:
             self._buf.append(data)
 
+        if self.ldcp_text is None:
+            cleaned = re.sub(r"\s+", " ", data or "").strip()
+            if re.fullmatch(r"(?:LDCP|Previous\s*Close):?", cleaned, re.IGNORECASE):
+                self._saw_ldcp_label = True
+
     def handle_endtag(self, tag):
-        if self._stack:
-            _, top_cls = self._stack.pop()
-            if self._capture_cls and re.search(r"\b" + re.escape(self._capture_cls) + r"\b", top_cls):
-                val = re.sub(r"\s+", " ", "".join(self._buf)).strip()
-                if self._capture_cls == "quote__close" and not self.close_text:
-                    self.close_text = val
-                elif self._capture_cls == "quote__name" and not self.name_text:
-                    self.name_text = val
-                elif self._capture_cls == "quote__sector" and not self.sector_text:
-                    self.sector_text = val
-                self._capture_cls = None
-                self._buf = []
+        if not self._stack:
+            return
+        _, top_cls = self._stack.pop()
+
+        if self._capture_cls and re.search(r"\b" + re.escape(self._capture_cls) + r"\b", top_cls):
+            val = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+            if self._capture_cls == "quote__close" and not self.close_text:
+                self.close_text = val
+            elif self._capture_cls == "quote__name" and not self.name_text:
+                self.name_text = val
+            elif self._capture_cls == "quote__sector" and not self.sector_text:
+                self.sector_text = val
+            elif self._capture_cls == "quote__ldcp" and not self.ldcp_text:
+                self.ldcp_text = val
+            self._capture_cls = None
+            self._buf = []
+        elif self._capture_ldcp_next:
+            val = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+            if parse_number(val) is not None and not self.ldcp_text:
+                self.ldcp_text = val
+                self._saw_ldcp_label = False
+            self._capture_ldcp_next = False
+            self._buf = []
 
 
 def fetch_company_quote(symbol):
@@ -103,10 +139,17 @@ def fetch_company_quote(symbol):
     price = parse_number(parser.close_text)
     if price is None or price <= 0:
         return None
+
+    ldcp = parse_number(parser.ldcp_text)
+    if ldcp is None or ldcp <= 0:
+        ldcp = extract_ldcp_fallback(html)
+
     entry = {
         "price": round(price, 4),
         "basis": "close",
     }
+    if ldcp is not None and ldcp > 0:
+        entry["ldcp"] = round(ldcp, 4)
     if parser.name_text:
         entry["name"] = parser.name_text
     if parser.sector_text:
@@ -149,7 +192,11 @@ def main(argv):
         except Exception as e:
             print("%s: fetch error (%s)" % (sym, e))
             got = None
-        print("%s: %s" % (sym, got["price"] if got else "no price found"))
+        print("%s: %s (ldcp=%s)" % (
+            sym,
+            got["price"] if got else "no price found",
+            got.get("ldcp") if got else None,
+        ))
         if got:
             prices[sym] = got
         time.sleep(0.35)
