@@ -4226,23 +4226,44 @@ function investAfterChange(){
   }
 }
   
-/* ---------- Live prices fetch (instant cache-busted fetch + optional workflow trigger) ---------- */
-function triggerGithubPriceWorkflow(url){
-  var token = window.GITHUB_ACTIONS_TOKEN || localStorage.getItem("ledgerline_gh_token") || "";
-  if (!token) return Promise.resolve(false);
-  var m = String(url || "").match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\//i);
-  if (!m) return Promise.resolve(false);
-  var owner = m[1], repo = m[2];
-  var wf = window.GITHUB_PRICE_WORKFLOW || "instant-refresh-prices.yml";
-  return fetch("https://api.github.com/repos/" + owner + "/" + repo + "/actions/workflows/" + wf + "/dispatches", {
+/* ---------- Live prices fetch (instant fetch + workflow trigger + auto-poll for new feed) ---------- */
+function dispatchPriceWorkflowWithName(owner, repo, token, wfName, ref){
+  return fetch("https://api.github.com/repos/" + owner + "/" + repo + "/actions/workflows/" + encodeURIComponent(wfName) + "/dispatches", {
     method: "POST",
     headers: {
       "Authorization": "Bearer " + token,
       "Accept": "application/vnd.github+json",
       "Content-Type": "application/json"
     },
-    body: JSON.stringify({ ref: "main" })
-  }).then(function(res){ return res.ok || res.status === 204; }).catch(function(){ return false; });
+    body: JSON.stringify({ ref: ref })
+  });
+}
+
+function triggerGithubPriceWorkflow(url){
+  var token = window.GITHUB_ACTIONS_TOKEN || localStorage.getItem("ledgerline_gh_token") || "";
+  if (!token) return Promise.resolve(false);
+  var m = String(url || "").match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\//i);
+  if (!m) return Promise.resolve(false);
+  var owner = m[1], repo = m[2];
+  var wfCandidates = window.GITHUB_PRICE_WORKFLOW
+    ? [window.GITHUB_PRICE_WORKFLOW]
+    : ["instant_refresh_prices.yml", "instant-refresh-prices.yml", "update-prices.yml", "update_prices.yml"];
+  var refs = ["main", "master"];
+
+  function tryCombo(i, j){
+    if (i >= wfCandidates.length) return Promise.resolve(false);
+    if (j >= refs.length) return tryCombo(i + 1, 0);
+    return dispatchPriceWorkflowWithName(owner, repo, token, wfCandidates[i], refs[j])
+      .then(function(res){
+        if (res.ok || res.status === 204) return true;
+        return tryCombo(i, j + 1);
+      })
+      .catch(function(){
+        return tryCombo(i, j + 1);
+      });
+  }
+
+  return tryCombo(0, 0);
 }
 
 function fetchPricesOnce(url){
@@ -4262,6 +4283,30 @@ function fetchPricesOnce(url){
     });
 }
 
+function pollUntilUpdated(url, prevUpdated){
+  var attempts = 0;
+  var maxAttempts = 6; // up to ~60 seconds
+  function step(){
+    attempts++;
+    fetchPricesOnce(url).then(function(j){
+      var changed = j && j.updated && j.updated !== prevUpdated;
+      if (changed){
+        var age = fmtAge(priceFreshness(j.updated, Date.now()).ageMin);
+        toast("Live prices updated (" + age + ")");
+        return;
+      }
+      if (attempts < maxAttempts){
+        setTimeout(step, 10000);
+      }
+    }).catch(function(){
+      if (attempts < maxAttempts){
+        setTimeout(step, 10000);
+      }
+    });
+  }
+  setTimeout(step, 10000);
+}
+
 function fetchPrices(manual){
   var url = investPricesUrl(window.location, window.PRICES_URL);
   if (!url){
@@ -4279,15 +4324,16 @@ function fetchPrices(manual){
 
   return fetchPricesOnce(url)
     .then(function(j){
+      var prevUpdated = j && j.updated ? j.updated : "";
       return triggerGithubPriceWorkflow(url).then(function(triggered){
         if (manual){
           var age = j && j.updated ? fmtAge(priceFreshness(j.updated, Date.now()).ageMin) : "just loaded";
           toast(triggered
-            ? "Instant refresh started on GitHub & latest feed loaded (" + age + ")"
-            : "Prices refreshed immediately (feed updated " + age + ")");
+            ? "GitHub refresh started — fetching latest prices (" + age + ")"
+            : "Feed checked (updated " + age + ")");
         }
         if (triggered){
-          setTimeout(function(){ fetchPricesOnce(url).catch(function(){}); }, 25000);
+          pollUntilUpdated(url, prevUpdated);
         }
       });
     })
@@ -4300,7 +4346,7 @@ function fetchPrices(manual){
       if (btn) btn.disabled = false;
     });
 }
-function investStartPolling(){
+  function investStartPolling(){
   if (invest.polling) return;
   invest.polling = true;
   if (!cloud.active && !invest.loaded) investLoadLocal();
